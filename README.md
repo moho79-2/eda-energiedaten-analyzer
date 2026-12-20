@@ -76,7 +76,7 @@ output paths as well.
 |---|---|
 | `zaehlpunkt_analyse.csv` | Per-Zählpunkt report based on **Übersicht**, with the dynamic report figures, cost/credit calculations, static totals, and static-minus-dynamic differences. |
 | `zaehlpunkt_analyse_lesbar.csv` | Per-consumption-point summary with house/apartment, allocated consumption, dynamic and static allocation/self-use, cost, savings, and the difference in savings. |
-| `gesamtuebersicht.csv` | One-row report totals for dynamic and static self-use savings, generation surplus (`Einspeisung`) income, and combined savings plus export income. |
+| `gesamtuebersicht_global.csv` | Persistent global totals for dynamic and static self-use savings, generation surplus (`Einspeisung`) income, and combined savings plus export income. Each source/report-interval pair gets one row; rerunning the same report replaces its existing row. |
 | `energiedaten_intervalle_lesbar.csv` | Wide, human-readable quarter-hour table. Consumer points show consumption plus dynamic/static Anteil and Eigendeckung; generation points show generation, allocated generation, and surplus values. |
 | `energiedaten_static_intervalle.csv` | Long-form interval-level static calculations, along with dynamic consumer values and generation readings. |
 | `energiedaten_static_zaehlpunkt_analyse.csv` | Per-Zählpunkt summary from `Energiedaten`, combining dynamic interval sums and static totals with cost and difference columns. |

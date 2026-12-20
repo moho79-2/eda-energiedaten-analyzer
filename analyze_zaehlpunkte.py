@@ -386,6 +386,41 @@ def write_csv(path, rows):
         writer.writerows(rows)
 
 
+def upsert_global_overview(path, row):
+    """Insert or replace a summary for one source and report interval."""
+    path = Path(path)
+    existing = []
+    if path.exists():
+        with path.open("r", newline="", encoding="utf-8-sig") as file:
+            existing = list(csv.DictReader(file, delimiter=";"))
+
+    key = (row["source_prefix"], row["report_start"], row["report_end"])
+    updated = []
+    replaced = False
+    for existing_row in existing:
+        existing_key = (
+            existing_row.get("source_prefix", ""),
+            existing_row.get("report_start", ""),
+            existing_row.get("report_end", ""),
+        )
+        if existing_key == key:
+            if not replaced:
+                updated.append(row)
+                replaced = True
+        else:
+            updated.append(existing_row)
+    if not replaced:
+        updated.append(row)
+    updated.sort(
+        key=lambda item: (
+            item.get("source_prefix", ""),
+            item.get("report_start", ""),
+            item.get("report_end", ""),
+        )
+    )
+    write_csv(path, updated)
+
+
 def write_readable_interval_csv(path, interval_rows, mapping):
     """Write static interval results in a wide, Energiedaten-like layout."""
     points = {}
@@ -531,8 +566,8 @@ def main():
     )
     parser.add_argument(
         "--final-overview", type=Path,
-        default=Path("gesamtuebersicht.csv"),
-        help="Output for one-row totals of savings and export income "
+        default=Path("gesamtuebersicht_global.csv"),
+        help="Persistent global overview, upserted by source and report interval "
              "(default: %(default)s)",
     )
     parser.add_argument(
@@ -558,7 +593,6 @@ def main():
         "readable_static_table",
         "dynamic_check",
         "readable_summary",
-        "final_overview",
     ):
         setattr(
             args,
@@ -631,6 +665,9 @@ def main():
     dynamic_savings_eur = dynamic_self_use_kwh * consumption_price_eur_kwh
     static_savings_eur = static_self_use_kwh * consumption_price_eur_kwh
     final_overview = [{
+        "source_prefix": source_prefix,
+        "report_start": date_suffix.split("_", 1)[0],
+        "report_end": date_suffix.split("_", 1)[1],
         "report_interval": date_suffix.replace("_", " to "),
         "consumption_price_cents_per_kwh": args.consumption_price,
         "generation_price_cents_per_kwh": args.generation_price,
@@ -644,7 +681,7 @@ def main():
         "dynamic_savings_plus_einspeisung_eur": dynamic_savings_eur + export_income_eur,
         "static_savings_plus_einspeisung_eur": static_savings_eur + export_income_eur,
     }]
-    write_csv(args.final_overview, final_overview)
+    upsert_global_overview(args.final_overview, final_overview[0])
 
     static_summary = []
     for point, energy in dynamic_energy.items():
@@ -782,7 +819,7 @@ def main():
     print(f"Net amount:  €{total_cost - total_credit:.2f}")
     print(f"CSV saved to {args.output}")
     print(f"Human-readable per-flat summary saved to {args.readable_summary}")
-    print(f"Final savings/export overview saved to {args.final_overview}")
+    print(f"Global savings/export overview updated: {args.final_overview}")
     print(f"Static interval table saved to {args.static_table}")
     print(f"Human-readable static interval table saved to {args.readable_static_table}")
     print(f"Static Zählpunkt summary saved to {args.static_summary}")
