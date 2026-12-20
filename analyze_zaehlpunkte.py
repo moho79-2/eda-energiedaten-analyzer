@@ -486,7 +486,7 @@ def readable_flat_summary(results, consumption_price_eur_kwh):
                 (dynamic_self_use - static_self_use) * consumption_price_eur_kwh
             ),
         })
-    return sorted(rows, key=lambda row: (row["house"], row["apartment"], row["zaehlpunkt"]))
+    return sorted(rows, key=lambda row: row["consumption_kwh"], reverse=True)
 
 
 def main():
