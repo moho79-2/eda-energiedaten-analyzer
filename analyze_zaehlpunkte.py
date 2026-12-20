@@ -412,6 +412,43 @@ def write_readable_interval_csv(path, interval_rows, mapping):
     write_csv(path, output_rows)
 
 
+def readable_flat_summary(results, consumption_price_eur_kwh):
+    rows = []
+    for result in results:
+        if result["energierichtung"] != "CONSUMPTION":
+            continue
+        location = result["wohnung"]
+        house, _, apartment = location.partition(" / ")
+        dynamic_self_use = result["shared_generation_self_use_kwh"]
+        static_self_use = result["static_shared_generation_self_use_kwh"]
+        rows.append({
+            "house": house,
+            "apartment": apartment,
+            "zaehlpunkt": result["zaehlpunkt"],
+            "consumption_kwh": result["consumption_kwh"],
+            "allocated_consumption_kwh": result["allocated_consumption_kwh"],
+            "dynamic_allocated_generation_kwh": result[
+                "shared_generation_allocated_kwh"
+            ],
+            "dynamic_allocated_self_use_kwh": dynamic_self_use,
+            "static_allocated_generation_kwh": result[
+                "static_shared_generation_allocated_kwh"
+            ],
+            "static_allocated_self_use_kwh": static_self_use,
+            "consumption_cost_eur": result["consumption_cost_eur"],
+            "dynamic_self_use_savings_eur": (
+                dynamic_self_use * consumption_price_eur_kwh
+            ),
+            "static_self_use_savings_eur": (
+                static_self_use * consumption_price_eur_kwh
+            ),
+            "savings_dynamic_minus_static_eur": (
+                (dynamic_self_use - static_self_use) * consumption_price_eur_kwh
+            ),
+        })
+    return sorted(rows, key=lambda row: (row["house"], row["apartment"], row["zaehlpunkt"]))
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Summarize measured consumption and generation per Zählpunkt."
@@ -446,6 +483,11 @@ def main():
         "--dynamic-check", type=Path,
         default=Path("energiedaten_dynamic_abgleich.csv"),
         help="Output for interval sums compared with Übersicht (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--readable-summary", type=Path,
+        default=Path("zaehlpunkt_analyse_lesbar.csv"),
+        help="Output for the human-readable per-flat summary (default: %(default)s)",
     )
     parser.add_argument(
         "--consumption-price", type=float, default=CONSUMPTION_PRICE_EUR_KWH * 100,
@@ -497,6 +539,10 @@ def main():
             static_self_use - overview["shared_generation_self_use_kwh"]
         )
     write_csv(args.output, results)
+    readable_summary = readable_flat_summary(
+        results, args.consumption_price / 100
+    )
+    write_csv(args.readable_summary, readable_summary)
 
     static_summary = []
     for point, energy in dynamic_energy.items():
@@ -633,6 +679,7 @@ def main():
     )
     print(f"Net amount:  €{total_cost - total_credit:.2f}")
     print(f"CSV saved to {args.output}")
+    print(f"Human-readable per-flat summary saved to {args.readable_summary}")
     print(f"Static interval table saved to {args.static_table}")
     print(f"Human-readable static interval table saved to {args.readable_static_table}")
     print(f"Static Zählpunkt summary saved to {args.static_summary}")
