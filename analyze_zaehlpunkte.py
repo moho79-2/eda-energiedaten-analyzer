@@ -178,6 +178,18 @@ def analyze_energiedaten(workbook, mapping):
                     if consumption_idx is not None and consumption_idx < len(row)
                     else 0
                 )
+                dynamic_share_col = details.get("shared_generation_allocated_kwh")
+                dynamic_self_use_col = details.get("shared_generation_self_use_kwh")
+                dynamic_share = (
+                    number(row[dynamic_share_col - 1])
+                    if dynamic_share_col and dynamic_share_col - 1 < len(row)
+                    else 0.0
+                )
+                dynamic_self_use = (
+                    number(row[dynamic_self_use_col - 1])
+                    if dynamic_self_use_col and dynamic_self_use_col - 1 < len(row)
+                    else 0.0
+                )
                 totals[point]["static_shared_generation_allocated_kwh"] += per_point_share
                 totals[point]["static_shared_generation_self_use_kwh"] += min(
                     per_point_share, consumption
@@ -188,6 +200,8 @@ def analyze_energiedaten(workbook, mapping):
                     "zaehlpunkt": point,
                     "static_percentage": totals[point]["static_percentage"],
                     "consumption_kwh": consumption,
+                    "dynamic_shared_generation_allocated_kwh": dynamic_share,
+                    "dynamic_shared_generation_self_use_kwh": dynamic_self_use,
                     "static_shared_generation_allocated_kwh": per_point_share,
                     "static_shared_generation_self_use_kwh": min(per_point_share, consumption),
                 })
@@ -321,7 +335,9 @@ def write_readable_interval_csv(path, interval_rows, mapping):
         prefix = f"Haus {house} | {apartment} | Zählpunkt {point}"
         fields.extend((
             f"{prefix} | Verbrauch [kWh]",
+            f"{prefix} | dynamischer Anteil [kWh]",
             f"{prefix} | statischer Anteil [kWh]",
+            f"{prefix} | dynamische Eigendeckung [kWh]",
             f"{prefix} | statische Eigendeckung [kWh]",
         ))
 
@@ -334,8 +350,14 @@ def write_readable_interval_csv(path, interval_rows, mapping):
             apartment = apartment.split(" / ", 1)[1] if " / " in apartment else "unbekannt"
             prefix = f"Haus {points[point]} | {apartment} | Zählpunkt {point}"
             output[f"{prefix} | Verbrauch [kWh]"] = row.get("consumption_kwh", 0.0)
+            output[f"{prefix} | dynamischer Anteil [kWh]"] = row.get(
+                "dynamic_shared_generation_allocated_kwh", 0.0
+            )
             output[f"{prefix} | statischer Anteil [kWh]"] = row.get(
                 "static_shared_generation_allocated_kwh", 0.0
+            )
+            output[f"{prefix} | dynamische Eigendeckung [kWh]"] = row.get(
+                "dynamic_shared_generation_self_use_kwh", 0.0
             )
             output[f"{prefix} | statische Eigendeckung [kWh]"] = row.get(
                 "static_shared_generation_self_use_kwh", 0.0
@@ -368,9 +390,10 @@ def main():
         help="Output for per-Zählpunkt static summary (default: %(default)s)",
     )
     parser.add_argument(
-        "--readable-static-table", type=Path,
-        default=Path("energiedaten_static_intervalle_lesbar.csv"),
-        help="Output for wide, human-readable static interval table "
+        "--readable-interval-table", "--readable-static-table",
+        dest="readable_static_table", type=Path,
+        default=Path("energiedaten_intervalle_lesbar.csv"),
+        help="Output for wide, human-readable dynamic/static interval table "
              "(default: %(default)s)",
     )
     parser.add_argument(

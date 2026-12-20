@@ -5,6 +5,7 @@ zaehlpunkt_analyse.csv
 energiedaten_dynamic_abgleich.csv
 energiedaten_static_intervalle.csv
 energiedaten_static_intervalle_lesbar.csv
+energiedaten_intervalle_lesbar.csv
 energiedaten_static_zaehlpunkt_analyse.csv
 
 # Local editor locks and Python cache
