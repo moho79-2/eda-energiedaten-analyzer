@@ -198,6 +198,7 @@ def analyze_energiedaten(workbook, mapping):
                     "timestamp": timestamp,
                     "haus": house,
                     "zaehlpunkt": point,
+                    "energierichtung": "CONSUMPTION",
                     "static_percentage": totals[point]["static_percentage"],
                     "consumption_kwh": consumption,
                     "dynamic_shared_generation_allocated_kwh": dynamic_share,
@@ -205,6 +206,27 @@ def analyze_energiedaten(workbook, mapping):
                     "static_shared_generation_allocated_kwh": per_point_share,
                     "static_shared_generation_self_use_kwh": min(per_point_share, consumption),
                 })
+        for point, details in points.items():
+            if details["direction"] != "GENERATION":
+                continue
+            mapped = mapping.get(point) or mapping.get(point[-6:].lstrip("0")) or ""
+            house = mapped.split(" / ", 1)[0] if " / " in mapped else ""
+
+            def interval_value(key):
+                col = details.get(key)
+                return number(row[col - 1]) if col and col - 1 < len(row) else 0.0
+
+            interval_rows.append({
+                "timestamp": timestamp,
+                "haus": house,
+                "zaehlpunkt": point,
+                "energierichtung": "GENERATION",
+                "static_percentage": totals[point]["static_percentage"],
+                "generation_kwh": interval_value("generation_kwh"),
+                "allocated_generation_kwh": interval_value("allocated_generation_kwh"),
+                "surplus_generation_kwh": interval_value("surplus_generation_kwh"),
+                "rest_surplus_kwh": interval_value("rest_surplus_kwh"),
+            })
     return dynamic, interval_rows, totals
 
 
@@ -313,8 +335,13 @@ def analyze(
 def write_csv(path, rows):
     if not rows:
         return
+    fields = []
+    for row in rows:
+        for field in row:
+            if field not in fields:
+                fields.append(field)
     with path.open("w", newline="", encoding="utf-8-sig") as file:
-        writer = csv.DictWriter(file, fieldnames=list(rows[0]), delimiter=";")
+        writer = csv.DictWriter(file, fieldnames=fields, delimiter=";")
         writer.writeheader()
         writer.writerows(rows)
 
@@ -322,10 +349,12 @@ def write_csv(path, rows):
 def write_readable_interval_csv(path, interval_rows, mapping):
     """Write static interval results in a wide, Energiedaten-like layout."""
     points = {}
+    directions = {}
     intervals = {}
     for row in interval_rows:
         point = row["zaehlpunkt"]
         points.setdefault(point, row["haus"])
+        directions.setdefault(point, row["energierichtung"])
         intervals.setdefault(row["timestamp"], {})[point] = row
 
     fields = ["Zeitstempel"]
@@ -333,13 +362,21 @@ def write_readable_interval_csv(path, interval_rows, mapping):
         apartment = mapping.get(point) or mapping.get(point[-6:].lstrip("0")) or ""
         apartment = apartment.split(" / ", 1)[1] if " / " in apartment else "unbekannt"
         prefix = f"Haus {house} | {apartment} | Zählpunkt {point}"
-        fields.extend((
-            f"{prefix} | Verbrauch [kWh]",
-            f"{prefix} | dynamischer Anteil [kWh]",
-            f"{prefix} | statischer Anteil [kWh]",
-            f"{prefix} | dynamische Eigendeckung [kWh]",
-            f"{prefix} | statische Eigendeckung [kWh]",
-        ))
+        if directions[point] == "GENERATION":
+            fields.extend((
+                f"{prefix} | gemeinschaftliche Erzeugung [kWh]",
+                f"{prefix} | zugeteilte Erzeugung [kWh]",
+                f"{prefix} | Überschusserzeugung [kWh]",
+                f"{prefix} | Restüberschuss [kWh]",
+            ))
+        else:
+            fields.extend((
+                f"{prefix} | Verbrauch [kWh]",
+                f"{prefix} | dynamischer Anteil [kWh]",
+                f"{prefix} | statischer Anteil [kWh]",
+                f"{prefix} | dynamische Eigendeckung [kWh]",
+                f"{prefix} | statische Eigendeckung [kWh]",
+            ))
 
     output_rows = []
     for timestamp, point_values in intervals.items():
@@ -349,6 +386,15 @@ def write_readable_interval_csv(path, interval_rows, mapping):
             apartment = mapping.get(point) or mapping.get(point[-6:].lstrip("0")) or ""
             apartment = apartment.split(" / ", 1)[1] if " / " in apartment else "unbekannt"
             prefix = f"Haus {points[point]} | {apartment} | Zählpunkt {point}"
+            if directions[point] == "GENERATION":
+                for key, label in (
+                    ("generation_kwh", "gemeinschaftliche Erzeugung"),
+                    ("allocated_generation_kwh", "zugeteilte Erzeugung"),
+                    ("surplus_generation_kwh", "Überschusserzeugung"),
+                    ("rest_surplus_kwh", "Restüberschuss"),
+                ):
+                    output[f"{prefix} | {label} [kWh]"] = row.get(key, 0.0)
+                continue
             output[f"{prefix} | Verbrauch [kWh]"] = row.get("consumption_kwh", 0.0)
             output[f"{prefix} | dynamischer Anteil [kWh]"] = row.get(
                 "dynamic_shared_generation_allocated_kwh", 0.0
