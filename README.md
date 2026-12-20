@@ -32,8 +32,9 @@ The report workbook must contain these sheets:
 
 ### Zählpunkt-to-apartment mapping
 
-By default, the script reads `Zuordnung.xls` from the current directory. The
-first worksheet must have these columns in its first row:
+Optionally place the mapping workbook at `./input/Zuordnung.xls`; if present,
+the script loads it automatically. The first worksheet must have these columns
+in its first row:
 
 | Haus | Wohnung | Zählpunkt |
 |---|---|---|
@@ -42,35 +43,52 @@ first worksheet must have these columns in its first row:
 
 Both full Zählpunkt IDs and the numeric suffixes used in the mapping file are
 supported. Apartment, common-area, and generation labels are included in the
-output. Use `--zuordnung PATH` to specify another mapping workbook.
+output. Use `-z PATH` to specify another mapping workbook.
+
+The mapping is optional. Without it, dynamic analysis still runs, but apartment
+labels are blank and the house-based static allocation is unavailable (static
+allocation columns are zero). The script prints a warning in that case.
 
 ## Run
 
+Put one or more EDA `.xlsx` reports in `./input`, then run:
+
 ```bash
-python analyze_zaehlpunkte.py path/to/eda-report.xlsx
+python analyze_zaehlpunkte.py
 ```
+
+With no workbook argument, the script processes **all `.xlsx` files** in
+`./input`. To process just one report:
+
+```bash
+python analyze_zaehlpunkte.py ./input/GC107122_2026-11-01T00_00-2026-11-30T23_45.xlsx
+```
+
+All generated CSVs are written to `./results`.
 
 By default, prices are **30 cents/kWh for consumption** and **18 cents/kWh for
 generation**. Override them in cents/kWh:
 
 ```bash
-python analyze_zaehlpunkte.py path/to/eda-report.xlsx \
+python analyze_zaehlpunkte.py \
   --consumption-price 30 \
   --generation-price 18
 ```
 
-Run `python analyze_zaehlpunkte.py --help` to see all options for changing
-input and output paths.
+The only mapping/file option is `-z PATH`; prices can also be configured with
+`--consumption-price` and `--generation-price`. Run
+`python analyze_zaehlpunkte.py --help` for details.
 
 ## Output files
 
 The script writes CSV files using semicolons as separators and UTF-8 with a BOM
 for spreadsheet compatibility. Every output filename is prefixed with the
 source workbook's first filename part and includes the report's start and end
-dates in `YYYY-MM-DD` format. For example, a workbook beginning
+dates in `YYYY-MM-DD` format. The persistent global overview is the exception:
+it always uses `./results/gesamtuebersicht_global.csv` so reports accumulate in
+one file. For example, a workbook beginning
 `GC107122_...xlsx` produces
-`GC107122_zaehlpunkt_analyse_2026-11-01_2026-11-30.csv`. This applies to custom
-output paths as well.
+`results/GC107122_zaehlpunkt_analyse_2026-11-01_2026-11-30.csv`.
 
 | File | Contents |
 |---|---|

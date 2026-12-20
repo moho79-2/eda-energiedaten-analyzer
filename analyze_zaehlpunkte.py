@@ -13,6 +13,8 @@ CONSUMPTION_PRICE_EUR_KWH = 0.30
 GENERATION_PRICE_EUR_KWH = 0.18
 SHEET_NAME = "Übersicht"
 ENERGY_SHEET_NAME = "Energiedaten"
+INPUT_DIR = Path("input")
+RESULTS_DIR = Path("results")
 
 
 def number(value):
@@ -141,6 +143,8 @@ def analyze_energiedaten(workbook, mapping):
     for point, details in points.items():
         mapped = mapping.get(point) or mapping.get(point[-6:].lstrip("0")) or ""
         house = mapped.split(" / ", 1)[0] if " / " in mapped else ""
+        if not house and not mapping and details["direction"] == "CONSUMPTION":
+            house = "Unzugeordnet"
         if not house:
             continue
         houses.setdefault(house, []).append(point)
@@ -251,6 +255,8 @@ def analyze_energiedaten(workbook, mapping):
                 continue
             mapped = mapping.get(point) or mapping.get(point[-6:].lstrip("0")) or ""
             house = mapped.split(" / ", 1)[0] if " / " in mapped else ""
+            if not house and not mapping:
+                house = "Unzugeordnet"
 
             def interval_value(key):
                 col = details.get(key)
@@ -349,7 +355,7 @@ def analyze(
         # community's total generation figure.
         income_kwh = (
             result["surplus_kwh"]
-            if result["wohnung"].endswith(" / Erzeugung")
+            if result["energierichtung"] == "GENERATION"
             else result["generation_kwh"]
         )
         result["income_kwh_for_credit"] = income_kwh
@@ -375,6 +381,8 @@ def analyze(
 def write_csv(path, rows):
     if not rows:
         return
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     fields = []
     for row in rows:
         for field in row:
@@ -524,94 +532,40 @@ def readable_flat_summary(results, consumption_price_eur_kwh):
     return sorted(rows, key=lambda row: row["consumption_kwh"], reverse=True)
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="Summarize measured consumption and generation per Zählpunkt."
-    )
-    parser.add_argument("workbook", type=Path, help="Path to the Excel workbook")
-    parser.add_argument(
-        "-o", "--output", type=Path, default=Path("zaehlpunkt_analyse.csv"),
-        help="Output CSV path (default: zaehlpunkt_analyse.csv)",
-    )
-    parser.add_argument(
-        "-z", "--zuordnung", type=Path, default=Path("Zuordnung.xls"),
-        help="Zuordnung workbook mapping Zählpunkt to Haus/Wohnung "
-             "(default: Zuordnung.xls)",
-    )
-    parser.add_argument(
-        "--static-table", type=Path, default=Path("energiedaten_static_intervalle.csv"),
-        help="Output for per-interval static allocation (default: %(default)s)",
-    )
-    parser.add_argument(
-        "--static-summary", type=Path,
-        default=Path("energiedaten_static_zaehlpunkt_analyse.csv"),
-        help="Output for per-Zählpunkt static summary (default: %(default)s)",
-    )
-    parser.add_argument(
-        "--readable-interval-table", "--readable-static-table",
-        dest="readable_static_table", type=Path,
-        default=Path("energiedaten_intervalle_lesbar.csv"),
-        help="Output for wide, human-readable dynamic/static interval table "
-             "(default: %(default)s)",
-    )
-    parser.add_argument(
-        "--dynamic-check", type=Path,
-        default=Path("energiedaten_dynamic_abgleich.csv"),
-        help="Output for interval sums compared with Übersicht (default: %(default)s)",
-    )
-    parser.add_argument(
-        "--readable-summary", type=Path,
-        default=Path("zaehlpunkt_analyse_lesbar.csv"),
-        help="Output for the human-readable per-flat summary (default: %(default)s)",
-    )
-    parser.add_argument(
-        "--final-overview", type=Path,
-        default=Path("gesamtuebersicht_global.csv"),
-        help="Persistent global overview, upserted by source and report interval "
-             "(default: %(default)s)",
-    )
-    parser.add_argument(
-        "--consumption-price", type=float, default=CONSUMPTION_PRICE_EUR_KWH * 100,
-        metavar="CENTS",
-        help="Consumption price in cents/kWh (default: 30)",
-    )
-    parser.add_argument(
-        "--generation-price", type=float, default=GENERATION_PRICE_EUR_KWH * 100,
-        metavar="CENTS",
-        help="Generation price in cents/kWh (default: 18)",
-    )
-    args = parser.parse_args()
-
+def process_workbook(args, workbook_path, mapping_path):
     if args.consumption_price < 0 or args.generation_price < 0:
-        parser.error("prices must be zero or greater")
-    date_suffix = report_date_suffix(args.workbook)
-    source_prefix = args.workbook.stem.split("_", 1)[0]
-    for argument in (
-        "output",
-        "static_table",
-        "static_summary",
-        "readable_static_table",
-        "dynamic_check",
-        "readable_summary",
-    ):
+        raise ValueError("prices must be zero or greater")
+    date_suffix = report_date_suffix(workbook_path)
+    source_prefix = workbook_path.stem.split("_", 1)[0]
+    output_names = {
+        "output": "zaehlpunkt_analyse.csv",
+        "static_table": "energiedaten_static_intervalle.csv",
+        "static_summary": "energiedaten_static_zaehlpunkt_analyse.csv",
+        "readable_static_table": "energiedaten_intervalle_lesbar.csv",
+        "dynamic_check": "energiedaten_dynamic_abgleich.csv",
+        "readable_summary": "zaehlpunkt_analyse_lesbar.csv",
+    }
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    for argument, filename in output_names.items():
         setattr(
             args,
             argument,
             add_report_filename_parts(
-                getattr(args, argument), source_prefix, date_suffix
+                RESULTS_DIR / filename, source_prefix, date_suffix
             ),
         )
+    args.final_overview = RESULTS_DIR / "gesamtuebersicht_global.csv"
     results = analyze(
-        args.workbook,
-        args.zuordnung,
+        workbook_path,
+        mapping_path,
         consumption_price_eur_kwh=args.consumption_price / 100,
         generation_price_eur_kwh=args.generation_price / 100,
     )
     if not results:
         raise SystemExit("No Zählpunkt data rows found in Übersicht.")
 
-    workbook = load_workbook(args.workbook, data_only=True, read_only=True)
-    mapping = load_apartment_mapping(args.zuordnung)
+    workbook = load_workbook(workbook_path, data_only=True, read_only=True)
+    mapping = load_apartment_mapping(mapping_path) if mapping_path else {}
     dynamic_energy, interval_rows, static_totals = analyze_energiedaten(workbook, mapping)
     write_csv(args.static_table, interval_rows)
     write_readable_interval_csv(args.readable_static_table, interval_rows, mapping)
@@ -687,9 +641,12 @@ def main():
     for point, energy in dynamic_energy.items():
         mapped = mapping.get(point) or mapping.get(point[-6:].lstrip("0")) or ""
         static = static_totals[point]
+        direction = next(
+            (r["energierichtung"] for r in results if r["zaehlpunkt"] == point), ""
+        )
         income_kwh = (
             energy["rest_surplus_kwh"]
-            if mapped.endswith(" / Erzeugung")
+            if direction == "GENERATION"
             else energy["generation_kwh"]
         )
         consumption_cost = energy["consumption_kwh"] * args.consumption_price / 100
@@ -697,9 +654,7 @@ def main():
         static_summary.append({
             "zaehlpunkt": point,
             "wohnung": mapped,
-            "energierichtung": next(
-                (r["energierichtung"] for r in results if r["zaehlpunkt"] == point), ""
-            ),
+            "energierichtung": direction,
             "consumption_kwh": energy["consumption_kwh"],
             "allocated_consumption_kwh": energy["allocated_consumption_kwh"],
             "dynamic_shared_generation_allocated_kwh": energy[
@@ -828,6 +783,54 @@ def main():
         f"{len(dynamic_check) - mismatches}/{len(dynamic_check)} comparisons match "
         f"(tolerance 0.000001 kWh); details in {args.dynamic_check}"
     )
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Summarize measured consumption and generation per Zählpunkt."
+    )
+    parser.add_argument(
+        "workbook", nargs="?", type=Path,
+        help="Optional single Excel report; otherwise process all .xlsx files in ./input",
+    )
+    parser.add_argument(
+        "-z", "--zuordnung", type=Path,
+        help="Optional mapping workbook; defaults to ./input/Zuordnung.xls when present",
+    )
+    parser.add_argument(
+        "--consumption-price", type=float, default=CONSUMPTION_PRICE_EUR_KWH * 100,
+        metavar="CENTS",
+        help="Consumption price in cents/kWh (default: 30)",
+    )
+    parser.add_argument(
+        "--generation-price", type=float, default=GENERATION_PRICE_EUR_KWH * 100,
+        metavar="CENTS",
+        help="Generation price in cents/kWh (default: 18)",
+    )
+    args = parser.parse_args()
+
+    if args.workbook:
+        workbooks = [args.workbook]
+    else:
+        workbooks = sorted(INPUT_DIR.glob("*.xlsx"))
+        if not workbooks:
+            parser.error(f"No .xlsx reports found in {INPUT_DIR}")
+    default_mapping = INPUT_DIR / "Zuordnung.xls"
+    mapping_path = args.zuordnung or (
+        default_mapping if default_mapping.is_file() else None
+    )
+    if args.zuordnung and not args.zuordnung.is_file():
+        parser.error(f"Mapping workbook not found: {args.zuordnung}")
+    if mapping_path is None:
+        print(
+            "Warning: no Zuordnung workbook found; dynamic analysis will run, "
+            "but house-based static allocation cannot be calculated."
+        )
+
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    for workbook_path in workbooks:
+        per_workbook_args = argparse.Namespace(**vars(args))
+        process_workbook(per_workbook_args, workbook_path, mapping_path)
 
 
 if __name__ == "__main__":
