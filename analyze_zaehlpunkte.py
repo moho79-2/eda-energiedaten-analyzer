@@ -3,6 +3,7 @@
 
 import argparse
 import csv
+from datetime import datetime
 from pathlib import Path
 
 from openpyxl import load_workbook
@@ -17,6 +18,45 @@ ENERGY_SHEET_NAME = "Energiedaten"
 def number(value):
     """Convert an Excel cell value to a number, treating blanks as zero."""
     return float(value) if value is not None else 0.0
+
+
+def date_tag(value):
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    text = str(value).strip()
+    for date_format in (
+        "%d.%m.%Y %H:%M:%S",
+        "%d.%m.%Y %H:%M",
+        "%d.%m.%Y",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d",
+    ):
+        try:
+            return datetime.strptime(text, date_format).date().isoformat()
+        except ValueError:
+            pass
+    raise ValueError(f"Could not parse report date {value!r}")
+
+
+def report_date_suffix(workbook_path):
+    workbook = load_workbook(workbook_path, data_only=True, read_only=True)
+    if SHEET_NAME not in workbook.sheetnames:
+        raise ValueError(f"Workbook has no sheet named {SHEET_NAME!r}")
+    sheet = workbook[SHEET_NAME]
+    start = date_tag(sheet.cell(3, 4).value)
+    end = date_tag(sheet.cell(3, 5).value)
+    return f"{start}_{end}"
+
+
+def add_report_filename_parts(path, source_prefix, date_suffix):
+    path = Path(path)
+    stem = path.stem
+    if not stem.startswith(f"{source_prefix}_"):
+        stem = f"{source_prefix}_{stem}"
+    date_part = f"_{date_suffix}"
+    if not stem.endswith(date_part):
+        stem = f"{stem}{date_part}"
+    return path.with_name(f"{stem}{path.suffix}")
 
 
 def load_apartment_mapping(mapping_path):
@@ -503,6 +543,23 @@ def main():
 
     if args.consumption_price < 0 or args.generation_price < 0:
         parser.error("prices must be zero or greater")
+    date_suffix = report_date_suffix(args.workbook)
+    source_prefix = args.workbook.stem.split("_", 1)[0]
+    for argument in (
+        "output",
+        "static_table",
+        "static_summary",
+        "readable_static_table",
+        "dynamic_check",
+        "readable_summary",
+    ):
+        setattr(
+            args,
+            argument,
+            add_report_filename_parts(
+                getattr(args, argument), source_prefix, date_suffix
+            ),
+        )
     results = analyze(
         args.workbook,
         args.zuordnung,

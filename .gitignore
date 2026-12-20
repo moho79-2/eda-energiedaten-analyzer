@@ -1,18 +1,14 @@
-# Local EDA source workbooks and generated reports
-GC107122_2026-11-01T00_00-2026-11-30T23_45.xlsx
-Zuordnung.xls
-zaehlpunkt_analyse.csv
-zaehlpunkt_analyse_lesbar.csv
-energiedaten_dynamic_abgleich.csv
-energiedaten_static_intervalle.csv
-energiedaten_static_intervalle_lesbar.csv
-energiedaten_intervalle_lesbar.csv
-energiedaten_static_zaehlpunkt_analyse.csv
+# Local Excel input workbooks
+*.xls
+*.xlsx
 
-# Local editor locks and Python cache
+# Generated CSV reports and analysis exports
+*.csv
+
+# Spreadsheet editor lock files
 .~lock.*#
-__pycache__/
 
-# Other projects in this workspace
-maps-grounding-app/
-spotify-export/
+# Python-generated files and local environments
+__pycache__/
+*.py[cod]
+.venv/
