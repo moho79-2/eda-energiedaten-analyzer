@@ -1,0 +1,578 @@
+#!/usr/bin/env python3
+"""Analyze consumption and generation per Zählpunkt from an Excel workbook."""
+
+import argparse
+import csv
+from pathlib import Path
+
+from openpyxl import load_workbook
+
+
+CONSUMPTION_PRICE_EUR_KWH = 0.30
+GENERATION_PRICE_EUR_KWH = 0.18
+SHEET_NAME = "Übersicht"
+ENERGY_SHEET_NAME = "Energiedaten"
+
+
+def number(value):
+    """Convert an Excel cell value to a number, treating blanks as zero."""
+    return float(value) if value is not None else 0.0
+
+
+def load_apartment_mapping(mapping_path):
+    """Map full Zählpunkt IDs to Haus/Wohnung labels from Zuordnung.xls."""
+    # Zuordnung.xls is actually an OOXML workbook despite its .xls extension.
+    # Passing a file object lets openpyxl detect the format by its contents.
+    with mapping_path.open("rb") as file:
+        workbook = load_workbook(file, data_only=True, read_only=True)
+        sheet = workbook[workbook.sheetnames[0]]
+        rows = sheet.iter_rows(values_only=True)
+        header = next(rows, ())
+        if not header or tuple(str(value).strip() for value in header[:3]) != (
+            "Haus", "Wohnung", "Zählpunkt"
+        ):
+            raise ValueError("Zuordnung file must start with Haus, Wohnung, Zählpunkt")
+
+        # Match either the exact full ID or the numeric suffix used by this file.
+        mapping = {}
+        for house, apartment, point in rows:
+            if point is None:
+                continue
+            point = str(point).strip()
+            label = str(apartment).strip() if apartment is not None else ""
+            if apartment == "Erzeugung":
+                label = f"{house} / Erzeugung"
+            elif apartment is not None:
+                label = f"{house} / Wohnung {label}"
+            mapping[point] = label
+            if point.isdigit():
+                mapping[point.lstrip("0")] = label
+        return mapping
+
+
+def analyze_energiedaten(workbook, mapping):
+    """Return dynamic interval sums, static interval rows, and static totals."""
+    if ENERGY_SHEET_NAME not in workbook.sheetnames:
+        raise ValueError(f"Workbook has no sheet named {ENERGY_SHEET_NAME!r}")
+
+    sheet = workbook[ENERGY_SHEET_NAME]
+    points = {}
+    for col in range(1, sheet.max_column, 2):
+        point = sheet.cell(2, col + 1).value
+        direction = sheet.cell(4, col + 1).value
+        metric = sheet.cell(14, col + 1).value
+        if not point or direction not in ("CONSUMPTION", "GENERATION"):
+            continue
+        point = str(point).strip()
+        points.setdefault(point, {"direction": direction})
+        metric_columns = (
+            ("consumption_kwh", "Gesamtverbrauch lt. Messung"),
+            ("allocated_consumption_kwh", "Verbrauch lt. Messung entsprechend"),
+            ("shared_generation_allocated_kwh", "Anteil gemeinschaftliche Erzeugung"),
+            ("shared_generation_self_use_kwh", "Eigendeckung gemeinschaftliche Erzeugung"),
+            ("renewable_self_use_kwh", "Eigendeckung aus erneuerbarer Energie"),
+            ("generation_kwh", "Gesamte gemeinschaftliche Erzeugung"),
+            ("allocated_generation_kwh", "Erzeugung lt. Messung entsprechend"),
+            ("surplus_generation_kwh", "Gesamt/Überschusserzeugung"),
+            ("rest_surplus_kwh", "Restüberschuss bei EG"),
+        )
+        for key, prefix in metric_columns:
+            if isinstance(metric, str) and metric.startswith(prefix):
+                points[point][key] = col + 1
+        if direction == "CONSUMPTION" and isinstance(metric, str) and metric.startswith(
+            "Gesamtverbrauch lt. Messung"
+        ):
+            points[point]["consumption_col"] = col + 1
+        elif direction == "GENERATION" and isinstance(metric, str) and metric.startswith(
+            "Gesamte gemeinschaftliche Erzeugung"
+        ):
+            points[point]["generation_col"] = col + 1
+
+    if not points:
+        raise ValueError("Could not identify Zählpunkt interval columns in Energiedaten")
+
+    houses = {}
+    house_generation = {}
+    house_point_counts = {}
+    for label in set(mapping.values()):
+        if " / " in label:
+            house = label.split(" / ", 1)[0]
+            house_point_counts[house] = house_point_counts.get(house, 0) + 1
+    for point, details in points.items():
+        mapped = mapping.get(point) or mapping.get(point[-6:].lstrip("0")) or ""
+        house = mapped.split(" / ", 1)[0] if " / " in mapped else ""
+        if not house:
+            continue
+        houses.setdefault(house, []).append(point)
+        if details["direction"] == "GENERATION" and mapped.endswith(" / Erzeugung"):
+            house_generation[house] = details
+
+    totals = {}
+    for point in points:
+        mapped = mapping.get(point) or mapping.get(point[-6:].lstrip("0")) or ""
+        house = mapped.split(" / ", 1)[0] if " / " in mapped else ""
+        totals[point] = {
+            "static_percentage": (
+                1 / house_point_counts[house] if house in house_point_counts else 0.0
+            ),
+            "static_shared_generation_allocated_kwh": 0.0,
+            "static_shared_generation_self_use_kwh": 0.0,
+        }
+
+    dynamic = {
+        point: {
+            "consumption_kwh": 0.0,
+            "allocated_consumption_kwh": 0.0,
+            "shared_generation_allocated_kwh": 0.0,
+            "shared_generation_self_use_kwh": 0.0,
+            "renewable_self_use_kwh": 0.0,
+            "generation_kwh": 0.0,
+            "allocated_generation_kwh": 0.0,
+            "surplus_generation_kwh": 0.0,
+            "rest_surplus_kwh": 0.0,
+        }
+        for point in points
+    }
+    interval_rows = []
+
+    # Row 16 is the period sum; interval readings start on row 17.
+    for row in sheet.iter_rows(min_row=17, values_only=True):
+        timestamp = row[0]
+        for point, details in points.items():
+            target = dynamic[point]
+            for key, prefix in (
+                ("consumption_kwh", "Gesamtverbrauch lt. Messung"),
+                ("allocated_consumption_kwh", "Verbrauch lt. Messung entsprechend"),
+                ("shared_generation_allocated_kwh", "Anteil gemeinschaftliche Erzeugung"),
+                ("shared_generation_self_use_kwh", "Eigendeckung gemeinschaftliche Erzeugung"),
+                ("renewable_self_use_kwh", "Eigendeckung aus erneuerbarer Energie"),
+                ("generation_kwh", "Gesamte gemeinschaftliche Erzeugung"),
+                ("allocated_generation_kwh", "Erzeugung lt. Messung entsprechend"),
+                ("surplus_generation_kwh", "Gesamt/Überschusserzeugung"),
+                ("rest_surplus_kwh", "Restüberschuss bei EG"),
+            ):
+                if key not in details:
+                    continue
+                idx = details[key] - 1
+                target[key] += number(row[idx] if idx < len(row) else None)
+
+        for house, house_points in houses.items():
+            generator = house_generation.get(house)
+            generation_col = generator.get("generation_col") if generator else None
+            generation_idx = generation_col - 1 if generation_col is not None else None
+            generation = (
+                number(row[generation_idx])
+                if generation_idx is not None and generation_idx < len(row)
+                else 0.0
+            )
+            denominator = house_point_counts.get(house, len(house_points))
+            per_point_share = generation / denominator if denominator else 0.0
+            for point in house_points:
+                details = points[point]
+                if details["direction"] != "CONSUMPTION":
+                    continue
+                consumption_col = details.get("consumption_col")
+                consumption_idx = consumption_col - 1 if consumption_col else None
+                consumption = (
+                    number(row[consumption_idx])
+                    if consumption_idx is not None and consumption_idx < len(row)
+                    else 0
+                )
+                totals[point]["static_shared_generation_allocated_kwh"] += per_point_share
+                totals[point]["static_shared_generation_self_use_kwh"] += min(
+                    per_point_share, consumption
+                )
+                interval_rows.append({
+                    "timestamp": timestamp,
+                    "haus": house,
+                    "zaehlpunkt": point,
+                    "static_percentage": totals[point]["static_percentage"],
+                    "consumption_kwh": consumption,
+                    "static_shared_generation_allocated_kwh": per_point_share,
+                    "static_shared_generation_self_use_kwh": min(per_point_share, consumption),
+                })
+    return dynamic, interval_rows, totals
+
+
+def analyze(
+    workbook_path,
+    mapping_path=None,
+    consumption_price_eur_kwh=CONSUMPTION_PRICE_EUR_KWH,
+    generation_price_eur_kwh=GENERATION_PRICE_EUR_KWH,
+):
+    workbook = load_workbook(workbook_path, data_only=True, read_only=True)
+    if SHEET_NAME not in workbook.sheetnames:
+        raise ValueError(f"Workbook has no sheet named {SHEET_NAME!r}")
+
+    sheet = workbook[SHEET_NAME]
+    headers = [cell.value for cell in sheet[6]]
+    columns = {header: index for index, header in enumerate(headers)}
+
+    def col(prefix):
+        matches = [i for i, header in enumerate(headers)
+                   if isinstance(header, str) and header.startswith(prefix)]
+        if not matches:
+            raise ValueError(f"Could not find column starting with {prefix!r}")
+        return matches[0]
+
+    idx = {
+        "id": columns["Zählpunkt"],
+        "direction": columns["Energierichtung"],
+        "measured_consumption": col("Gesamtverbrauch lt. Messung"),
+        "allocated_consumption": col("Verbrauch lt. Messung entsprechend"),
+        "shared_allocation": col("Anteil gemeinschaftliche Erzeugung"),
+        "shared_self_use": col("Eigendeckung gemeinschaftliche Erzeugung"),
+        "measured_generation": col("Gesamte gemeinschaftliche Erzeugung"),
+        "allocated_generation": col("Erzeugung lt. Messung entsprechend"),
+        "surplus": col("Restüberschuss bei EG"),
+    }
+
+    mapping = load_apartment_mapping(mapping_path) if mapping_path else {}
+    results = {}
+    for row in sheet.iter_rows(min_row=7, values_only=True):
+        point = row[idx["id"]]
+        if not point:
+            continue
+        point = str(point).strip()
+        suffix = point[-6:].lstrip("0")
+        apartment = mapping.get(point) or mapping.get(suffix) or ""
+        direction = str(row[idx["direction"]] or "").strip().upper()
+        if not direction:
+            if number(row[idx["measured_consumption"]]) or number(
+                row[idx["allocated_consumption"]]
+            ):
+                direction = "CONSUMPTION"
+            elif number(row[idx["measured_generation"]]) or number(
+                row[idx["allocated_generation"]]
+            ):
+                direction = "GENERATION"
+        result = results.setdefault(point, {
+            "zaehlpunkt": point,
+            "wohnung": apartment,
+            "energierichtung": direction,
+            "consumption_kwh": 0.0,
+            "allocated_consumption_kwh": 0.0,
+            "shared_generation_allocated_kwh": 0.0,
+            "shared_generation_self_use_kwh": 0.0,
+            "generation_kwh": 0.0,
+            "allocated_generation_kwh": 0.0,
+            "surplus_kwh": 0.0,
+        })
+        if direction == "CONSUMPTION":
+            result["consumption_kwh"] += number(row[idx["measured_consumption"]])
+            result["allocated_consumption_kwh"] += number(row[idx["allocated_consumption"]])
+            result["shared_generation_allocated_kwh"] += number(row[idx["shared_allocation"]])
+            result["shared_generation_self_use_kwh"] += number(row[idx["shared_self_use"]])
+        elif direction == "GENERATION":
+            result["generation_kwh"] += number(row[idx["measured_generation"]])
+            result["allocated_generation_kwh"] += number(row[idx["allocated_generation"]])
+            result["surplus_kwh"] += number(row[idx["surplus"]])
+
+    for result in results.values():
+        # The generation Zählpunkt's income is based on its surplus, not the
+        # community's total generation figure.
+        income_kwh = (
+            result["surplus_kwh"]
+            if result["wohnung"].endswith(" / Erzeugung")
+            else result["generation_kwh"]
+        )
+        result["income_kwh_for_credit"] = income_kwh
+        result["consumption_cost_eur"] = result["consumption_kwh"] * consumption_price_eur_kwh
+        result["generation_credit_eur"] = income_kwh * generation_price_eur_kwh
+        result["allocated_generation_cost_eur"] = (
+            result["allocated_generation_kwh"] * generation_price_eur_kwh
+        )
+        result["shared_generation_allocated_cost_eur"] = (
+            result["shared_generation_allocated_kwh"] * consumption_price_eur_kwh
+        )
+        result["shared_generation_self_use_cost_eur"] = (
+            result["shared_generation_self_use_kwh"] * consumption_price_eur_kwh
+        )
+        result["net_cost_eur"] = result["consumption_cost_eur"] - result["generation_credit_eur"]
+    return sorted(
+        results.values(),
+        key=lambda result: result["shared_generation_allocated_kwh"],
+        reverse=True,
+    )
+
+
+def write_csv(path, rows):
+    if not rows:
+        return
+    with path.open("w", newline="", encoding="utf-8-sig") as file:
+        writer = csv.DictWriter(file, fieldnames=list(rows[0]), delimiter=";")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def write_readable_interval_csv(path, interval_rows, mapping):
+    """Write static interval results in a wide, Energiedaten-like layout."""
+    points = {}
+    intervals = {}
+    for row in interval_rows:
+        point = row["zaehlpunkt"]
+        points.setdefault(point, row["haus"])
+        intervals.setdefault(row["timestamp"], {})[point] = row
+
+    fields = ["Zeitstempel"]
+    for point, house in points.items():
+        apartment = mapping.get(point) or mapping.get(point[-6:].lstrip("0")) or ""
+        apartment = apartment.split(" / ", 1)[1] if " / " in apartment else "unbekannt"
+        prefix = f"Haus {house} | {apartment} | Zählpunkt {point}"
+        fields.extend((
+            f"{prefix} | Verbrauch [kWh]",
+            f"{prefix} | statischer Anteil [kWh]",
+            f"{prefix} | statische Eigendeckung [kWh]",
+        ))
+
+    output_rows = []
+    for timestamp, point_values in intervals.items():
+        output = {"Zeitstempel": timestamp}
+        for point in points:
+            row = point_values.get(point, {})
+            apartment = mapping.get(point) or mapping.get(point[-6:].lstrip("0")) or ""
+            apartment = apartment.split(" / ", 1)[1] if " / " in apartment else "unbekannt"
+            prefix = f"Haus {points[point]} | {apartment} | Zählpunkt {point}"
+            output[f"{prefix} | Verbrauch [kWh]"] = row.get("consumption_kwh", 0.0)
+            output[f"{prefix} | statischer Anteil [kWh]"] = row.get(
+                "static_shared_generation_allocated_kwh", 0.0
+            )
+            output[f"{prefix} | statische Eigendeckung [kWh]"] = row.get(
+                "static_shared_generation_self_use_kwh", 0.0
+            )
+        output_rows.append(output)
+    write_csv(path, output_rows)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Summarize measured consumption and generation per Zählpunkt."
+    )
+    parser.add_argument("workbook", type=Path, help="Path to the Excel workbook")
+    parser.add_argument(
+        "-o", "--output", type=Path, default=Path("zaehlpunkt_analyse.csv"),
+        help="Output CSV path (default: zaehlpunkt_analyse.csv)",
+    )
+    parser.add_argument(
+        "-z", "--zuordnung", type=Path, default=Path("Zuordnung.xls"),
+        help="Zuordnung workbook mapping Zählpunkt to Haus/Wohnung "
+             "(default: Zuordnung.xls)",
+    )
+    parser.add_argument(
+        "--static-table", type=Path, default=Path("energiedaten_static_intervalle.csv"),
+        help="Output for per-interval static allocation (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--static-summary", type=Path,
+        default=Path("energiedaten_static_zaehlpunkt_analyse.csv"),
+        help="Output for per-Zählpunkt static summary (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--readable-static-table", type=Path,
+        default=Path("energiedaten_static_intervalle_lesbar.csv"),
+        help="Output for wide, human-readable static interval table "
+             "(default: %(default)s)",
+    )
+    parser.add_argument(
+        "--dynamic-check", type=Path,
+        default=Path("energiedaten_dynamic_abgleich.csv"),
+        help="Output for interval sums compared with Übersicht (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--consumption-price", type=float, default=CONSUMPTION_PRICE_EUR_KWH * 100,
+        metavar="CENTS",
+        help="Consumption price in cents/kWh (default: 30)",
+    )
+    parser.add_argument(
+        "--generation-price", type=float, default=GENERATION_PRICE_EUR_KWH * 100,
+        metavar="CENTS",
+        help="Generation price in cents/kWh (default: 18)",
+    )
+    args = parser.parse_args()
+
+    if args.consumption_price < 0 or args.generation_price < 0:
+        parser.error("prices must be zero or greater")
+    results = analyze(
+        args.workbook,
+        args.zuordnung,
+        consumption_price_eur_kwh=args.consumption_price / 100,
+        generation_price_eur_kwh=args.generation_price / 100,
+    )
+    if not results:
+        raise SystemExit("No Zählpunkt data rows found in Übersicht.")
+
+    workbook = load_workbook(args.workbook, data_only=True, read_only=True)
+    mapping = load_apartment_mapping(args.zuordnung)
+    dynamic_energy, interval_rows, static_totals = analyze_energiedaten(workbook, mapping)
+    write_csv(args.static_table, interval_rows)
+    write_readable_interval_csv(args.readable_static_table, interval_rows, mapping)
+
+    overview_by_point = {row["zaehlpunkt"]: row for row in results}
+    for point, overview in overview_by_point.items():
+        static = static_totals.get(point, {})
+        static_allocated = static.get("static_shared_generation_allocated_kwh", 0.0)
+        static_self_use = static.get("static_shared_generation_self_use_kwh", 0.0)
+        overview["static_percentage"] = static.get("static_percentage", 0.0)
+        overview["static_shared_generation_allocated_kwh"] = static_allocated
+        overview["static_shared_generation_self_use_kwh"] = static_self_use
+        overview["static_shared_generation_allocated_cost_eur"] = (
+            static_allocated * args.consumption_price / 100
+        )
+        overview["static_shared_generation_self_use_cost_eur"] = (
+            static_self_use * args.consumption_price / 100
+        )
+        overview["static_minus_dynamic_shared_generation_allocated_kwh"] = (
+            static_allocated - overview["shared_generation_allocated_kwh"]
+        )
+        overview["static_minus_dynamic_shared_generation_self_use_kwh"] = (
+            static_self_use - overview["shared_generation_self_use_kwh"]
+        )
+    write_csv(args.output, results)
+
+    static_summary = []
+    for point, energy in dynamic_energy.items():
+        mapped = mapping.get(point) or mapping.get(point[-6:].lstrip("0")) or ""
+        static = static_totals[point]
+        income_kwh = (
+            energy["rest_surplus_kwh"]
+            if mapped.endswith(" / Erzeugung")
+            else energy["generation_kwh"]
+        )
+        consumption_cost = energy["consumption_kwh"] * args.consumption_price / 100
+        generation_credit = income_kwh * args.generation_price / 100
+        static_summary.append({
+            "zaehlpunkt": point,
+            "wohnung": mapped,
+            "energierichtung": next(
+                (r["energierichtung"] for r in results if r["zaehlpunkt"] == point), ""
+            ),
+            "consumption_kwh": energy["consumption_kwh"],
+            "allocated_consumption_kwh": energy["allocated_consumption_kwh"],
+            "dynamic_shared_generation_allocated_kwh": energy[
+                "shared_generation_allocated_kwh"
+            ],
+            "static_shared_generation_allocated_kwh": static[
+                "static_shared_generation_allocated_kwh"
+            ],
+            "static_minus_dynamic_shared_generation_allocated_kwh": (
+                static["static_shared_generation_allocated_kwh"]
+                - energy["shared_generation_allocated_kwh"]
+            ),
+            "dynamic_shared_generation_self_use_kwh": energy[
+                "shared_generation_self_use_kwh"
+            ],
+            "static_shared_generation_self_use_kwh": static[
+                "static_shared_generation_self_use_kwh"
+            ],
+            "static_minus_dynamic_shared_generation_self_use_kwh": (
+                static["static_shared_generation_self_use_kwh"]
+                - energy["shared_generation_self_use_kwh"]
+            ),
+            "static_percentage": static["static_percentage"],
+            "generation_kwh": energy["generation_kwh"],
+            "allocated_generation_kwh": energy["allocated_generation_kwh"],
+            "surplus_generation_kwh": energy["surplus_generation_kwh"],
+            "rest_surplus_kwh": energy["rest_surplus_kwh"],
+            "income_kwh_for_credit": income_kwh,
+            "consumption_cost_eur": consumption_cost,
+            "generation_credit_eur": generation_credit,
+            "allocated_generation_cost_eur": (
+                energy["allocated_generation_kwh"] * args.generation_price / 100
+            ),
+            "dynamic_shared_generation_allocated_cost_eur": (
+                energy["shared_generation_allocated_kwh"]
+                * args.consumption_price / 100
+            ),
+            "static_shared_generation_allocated_cost_eur": (
+                static["static_shared_generation_allocated_kwh"]
+                * args.consumption_price / 100
+            ),
+            "dynamic_shared_generation_self_use_cost_eur": (
+                energy["shared_generation_self_use_kwh"]
+                * args.consumption_price / 100
+            ),
+            "static_shared_generation_self_use_cost_eur": (
+                static["static_shared_generation_self_use_kwh"]
+                * args.consumption_price / 100
+            ),
+            "net_cost_eur": consumption_cost - generation_credit,
+        })
+    static_summary.sort(
+        key=lambda row: row["static_shared_generation_allocated_kwh"], reverse=True
+    )
+    write_csv(args.static_summary, static_summary)
+
+    check_fields = (
+        ("consumption_kwh", "consumption_kwh"),
+        ("allocated_consumption_kwh", "allocated_consumption_kwh"),
+        ("shared_generation_allocated_kwh", "shared_generation_allocated_kwh"),
+        ("shared_generation_self_use_kwh", "shared_generation_self_use_kwh"),
+        ("generation_kwh", "generation_kwh"),
+        ("allocated_generation_kwh", "allocated_generation_kwh"),
+        ("surplus_kwh", "rest_surplus_kwh"),
+    )
+    dynamic_check = []
+    for point, overview in overview_by_point.items():
+        energy = dynamic_energy.get(point, {})
+        for overview_key, energy_key in check_fields:
+            overview_value = overview[overview_key]
+            energy_value = energy.get(energy_key, 0.0)
+            dynamic_check.append({
+                "zaehlpunkt": point,
+                "wohnung": overview["wohnung"],
+                "metric": overview_key,
+                "uebersicht_kwh": overview_value,
+                "energiedaten_dynamic_kwh": energy_value,
+                "difference_kwh": energy_value - overview_value,
+                "matches": abs(energy_value - overview_value) < 0.000001,
+            })
+    write_csv(args.dynamic_check, dynamic_check)
+    mismatches = sum(not row["matches"] for row in dynamic_check)
+
+    total_consumption = sum(r["consumption_kwh"] for r in results)
+    total_generation = sum(r["generation_kwh"] for r in results)
+    total_allocated_generation = sum(r["allocated_generation_kwh"] for r in results)
+    total_cost = sum(r["consumption_cost_eur"] for r in results)
+    total_credit = sum(r["generation_credit_eur"] for r in results)
+    total_allocated_credit = sum(r["allocated_generation_cost_eur"] for r in results)
+    total_shared_allocation_cost = sum(
+        r["shared_generation_allocated_cost_eur"] for r in results
+    )
+    total_shared_self_use_cost = sum(
+        r["shared_generation_self_use_cost_eur"] for r in results
+    )
+    print(f"Analyzed {len(results)} Zählpunkt(e) from {SHEET_NAME}.")
+    print(
+        f"Consumption: {total_consumption:.3f} kWh — €{total_cost:.2f} "
+        f"at {args.consumption_price:g} c/kWh"
+    )
+    print(
+        f"Generation/income: €{total_credit:.2f} "
+        f"at {args.generation_price:g} c/kWh"
+    )
+    print(
+        f"Allocated generation: {total_allocated_generation:.3f} kWh — "
+        f"€{total_allocated_credit:.2f} at {args.generation_price:g} c/kWh"
+    )
+    print(
+        f"Shared generation allocated: "
+        f"€{total_shared_allocation_cost:.2f} at {args.consumption_price:g} c/kWh"
+    )
+    print(
+        f"Shared generation self-use: "
+        f"€{total_shared_self_use_cost:.2f} at {args.consumption_price:g} c/kWh"
+    )
+    print(f"Net amount:  €{total_cost - total_credit:.2f}")
+    print(f"CSV saved to {args.output}")
+    print(f"Static interval table saved to {args.static_table}")
+    print(f"Human-readable static interval table saved to {args.readable_static_table}")
+    print(f"Static Zählpunkt summary saved to {args.static_summary}")
+    print(
+        f"Dynamic Energiedaten vs Übersicht: "
+        f"{len(dynamic_check) - mismatches}/{len(dynamic_check)} comparisons match "
+        f"(tolerance 0.000001 kWh); details in {args.dynamic_check}"
+    )
+
+
+if __name__ == "__main__":
+    main()
