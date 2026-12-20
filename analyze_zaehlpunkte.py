@@ -530,6 +530,12 @@ def main():
         help="Output for the human-readable per-flat summary (default: %(default)s)",
     )
     parser.add_argument(
+        "--final-overview", type=Path,
+        default=Path("gesamtuebersicht.csv"),
+        help="Output for one-row totals of savings and export income "
+             "(default: %(default)s)",
+    )
+    parser.add_argument(
         "--consumption-price", type=float, default=CONSUMPTION_PRICE_EUR_KWH * 100,
         metavar="CENTS",
         help="Consumption price in cents/kWh (default: 30)",
@@ -552,6 +558,7 @@ def main():
         "readable_static_table",
         "dynamic_check",
         "readable_summary",
+        "final_overview",
     ):
         setattr(
             args,
@@ -600,6 +607,44 @@ def main():
         results, args.consumption_price / 100
     )
     write_csv(args.readable_summary, readable_summary)
+    consumption_price_eur_kwh = args.consumption_price / 100
+    dynamic_self_use_kwh = sum(
+        row["shared_generation_self_use_kwh"]
+        for row in results
+        if row["energierichtung"] == "CONSUMPTION"
+    )
+    static_self_use_kwh = sum(
+        row["static_shared_generation_self_use_kwh"]
+        for row in results
+        if row["energierichtung"] == "CONSUMPTION"
+    )
+    export_kwh = sum(
+        row["income_kwh_for_credit"]
+        for row in results
+        if row["energierichtung"] == "GENERATION"
+    )
+    export_income_eur = sum(
+        row["generation_credit_eur"]
+        for row in results
+        if row["energierichtung"] == "GENERATION"
+    )
+    dynamic_savings_eur = dynamic_self_use_kwh * consumption_price_eur_kwh
+    static_savings_eur = static_self_use_kwh * consumption_price_eur_kwh
+    final_overview = [{
+        "report_interval": date_suffix.replace("_", " to "),
+        "consumption_price_cents_per_kwh": args.consumption_price,
+        "generation_price_cents_per_kwh": args.generation_price,
+        "dynamic_self_use_kwh": dynamic_self_use_kwh,
+        "dynamic_savings_eur": dynamic_savings_eur,
+        "static_self_use_kwh": static_self_use_kwh,
+        "static_savings_eur": static_savings_eur,
+        "dynamic_minus_static_savings_eur": dynamic_savings_eur - static_savings_eur,
+        "einspeisung_surplus_kwh": export_kwh,
+        "einspeisung_income_eur": export_income_eur,
+        "dynamic_savings_plus_einspeisung_eur": dynamic_savings_eur + export_income_eur,
+        "static_savings_plus_einspeisung_eur": static_savings_eur + export_income_eur,
+    }]
+    write_csv(args.final_overview, final_overview)
 
     static_summary = []
     for point, energy in dynamic_energy.items():
@@ -737,6 +782,7 @@ def main():
     print(f"Net amount:  €{total_cost - total_credit:.2f}")
     print(f"CSV saved to {args.output}")
     print(f"Human-readable per-flat summary saved to {args.readable_summary}")
+    print(f"Final savings/export overview saved to {args.final_overview}")
     print(f"Static interval table saved to {args.static_table}")
     print(f"Human-readable static interval table saved to {args.readable_static_table}")
     print(f"Static Zählpunkt summary saved to {args.static_summary}")
